@@ -321,6 +321,15 @@ jobs:
 
       - name: Build no runner e montar o pacote de deploy (prebuild)
         if: inputs.prebuild == 'true'
+        # O build (npm ci + verify-bundle, que sobe o dist/index.js) roda SEM a
+        # credencial de deploy: o firebase-admin nao aceita o arquivo de
+        # credencial federada (external_account) em GOOGLE_APPLICATION_CREDENTIALS
+        # e quebrava o boot ("Invalid contents in the credentials file"). De
+        # quebra, scripts de pacotes npm nao enxergam a credencial do GCP.
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ''
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ''
+          GOOGLE_GHA_CREDS_PATH: ''
         run: |
           set -euo pipefail
           npm ci --no-audit --no-fund
