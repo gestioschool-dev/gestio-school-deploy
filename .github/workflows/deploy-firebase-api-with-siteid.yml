@@ -55,15 +55,6 @@ on:
         required: false
         type: string
         default: "always"
-    secrets:
-      FIREBASE_DEV:
-        required: false
-      FIREBASE_QA:
-        required: false
-      FIREBASE_SANDBOX:
-        required: false
-      FIREBASE:
-        required: false
 
 concurrency:
   group: pipeline-unica-${{ github.workflow }}-${{ github.ref }}
@@ -172,33 +163,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 'auth dev'
-        if: github.ref_name == 'dev'
-        uses: 'google-github-actions/auth@v2'
-        with:
-          credentials_json: '${{ secrets.FIREBASE_DEV }}'
-          export_default_credentials: true
+      # Projeto GCP do ambiente, pela branch. Nada aqui e segredo: sao so os
+      # identificadores do pool de Workload Identity Federation e da service
+      # account de deploy (gh-deploy-api, privilegio minimo, SEM chave). O
+      # provider de cada projeto so aceita token OIDC da org gestioschool-dev
+      # vindo da branch do proprio ambiente (prod = main), e cada repositorio
+      # precisa estar liberado na service account.
+      - name: Definir projeto GCP pela branch
+        id: gcp
+        run: |
+          case "${GITHUB_REF_NAME}" in
+            main)    P=gestio-school;         N=278488453933 ;;
+            dev)     P=gestio-school-dev;     N=137855508884 ;;
+            qa)      P=gestio-school-qa;      N=299108808953 ;;
+            sandbox) P=gestio-school-sandbox; N=794452000345 ;;
+            *) echo "::error::Branch '${GITHUB_REF_NAME}' nao tem ambiente GCP configurado."; exit 1 ;;
+          esac
+          echo "project_id=$P" >> "$GITHUB_OUTPUT"
+          echo "provider=projects/$N/locations/global/workloadIdentityPools/github/providers/gestioschool" >> "$GITHUB_OUTPUT"
+          echo "service_account=gh-deploy-api@$P.iam.gserviceaccount.com" >> "$GITHUB_OUTPUT"
 
-      - name: 'auth qa'
-        if: github.ref_name == 'qa'
+      - name: Autenticar no GCP (Workload Identity Federation, sem chave)
         uses: 'google-github-actions/auth@v2'
         with:
-          credentials_json: '${{ secrets.FIREBASE_QA }}'
-          export_default_credentials: true
-
-      - name: 'auth sandbox'
-        if: github.ref_name == 'sandbox'
-        uses: 'google-github-actions/auth@v2'
-        with:
-          credentials_json: '${{ secrets.FIREBASE_SANDBOX }}'
-          export_default_credentials: true
-
-      - name: 'auth main'
-        if: github.ref_name == 'main'
-        uses: 'google-github-actions/auth@v2'
-        with:
-          credentials_json: '${{ secrets.FIREBASE }}'
-          export_default_credentials: true
+          project_id: ${{ steps.gcp.outputs.project_id }}
+          workload_identity_provider: ${{ steps.gcp.outputs.provider }}
+          service_account: ${{ steps.gcp.outputs.service_account }}
 
       - name: 'Set up Cloud SDK'
         uses: 'google-github-actions/setup-gcloud@v2'
@@ -219,7 +209,7 @@ jobs:
             echo "ENV=SANDBOX_" >> $GITHUB_ENV
             echo "ENV_DB=sandbox_" >> $GITHUB_ENV
           fi
-          echo "project_id=$(gcloud config get-value project)" >> $GITHUB_OUTPUT
+          echo "project_id=${{ steps.gcp.outputs.project_id }}" >> $GITHUB_OUTPUT
 
       - name: Acessar segredos do Secret Manager (paralelo)
         id: secret
@@ -281,47 +271,14 @@ jobs:
             MEASUREMENTID: "${{ steps.secret.outputs.MEASUREMENTID }}"
             SITEID: '${{ steps.secret.outputs.SITEID }}'
             HTTP: https
+            # Firebase Admin usa a identidade da propria function (ADC, metadata
+            # server) — nenhuma chave de service account no pacote.
+            USE_ADC: "true"
             INTERNAL_API_SECRET: "${{ steps.secret.outputs.INTERNAL_API_SECRET }}"
             SERVICE_ACCOUNT_TENANT_STRICT: "${{ steps.secret.outputs.SERVICE_ACCOUNT_TENANT_STRICT }}"
             RECAPTCHA_ENABLED: "${{ steps.secret.outputs.RECAPTCHA_ENABLED }}"
             RECAPTCHA_SITE_KEY: "${{ steps.secret.outputs.RECAPTCHA_SITE_KEY }}"
             RECAPTCHA_MIN_SCORE: "${{ steps.secret.outputs.RECAPTCHA_MIN_SCORE }}"
-
-      - name: Write file firebase account DEV
-        if: github.ref_name == 'dev'
-        uses: 'DamianReeves/write-file-action@master'
-        with:
-          path: ./firebase.json
-          write-mode: overwrite
-          contents: |
-            ${{ secrets.FIREBASE_DEV }}
-
-      - name: Write file firebase account QA
-        if: github.ref_name == 'qa'
-        uses: 'DamianReeves/write-file-action@master'
-        with:
-          path: ./firebase.json
-          write-mode: overwrite
-          contents: |
-            ${{ secrets.FIREBASE_QA }}
-
-      - name: Write file firebase account SANDBOX
-        if: github.ref_name == 'sandbox'
-        uses: 'DamianReeves/write-file-action@master'
-        with:
-          path: ./firebase.json
-          write-mode: overwrite
-          contents: |
-            ${{ secrets.FIREBASE_SANDBOX }}
-
-      - name: Write file firebase account PROD
-        if: github.ref_name == 'main'
-        uses: 'DamianReeves/write-file-action@master'
-        with:
-          path: ./firebase.json
-          write-mode: overwrite
-          contents: |
-            ${{ secrets.FIREBASE }}
 
       - name: Replace placeholder no src/index.ts
         run: |
@@ -348,7 +305,11 @@ jobs:
           rm -rf .deploy
           mkdir .deploy
           cp -R dist .deploy/dist
-          cp package-lock.json firebase.json .deploy/
+          cp package-lock.json .deploy/
+          # Transitorio: o codigo que ainda faz require("firebase.json") so
+          # precisa que o arquivo exista — com USE_ADC=true ele nao e usado como
+          # credencial. Some quando os repos pararem de versionar o arquivo.
+          if [ -f firebase.json ]; then cp firebase.json .deploy/; fi
           # package.json do pacote:
           # - sem scripts: sem `build`/`gcp-build` o buildpack faz só a instalação
           #   de produção, e sem `postinstall` (prisma generate) ele não depende
